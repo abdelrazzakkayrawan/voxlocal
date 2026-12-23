@@ -53,6 +53,18 @@ struct Cli {
     #[arg(long, default_value_t = 8)]
     freefall_max_turns: u32,
 
+    /// Path to Freefall's bundled Python executable (env: VOXLOCAL_FREEFALL_PYTHON)
+    #[arg(
+        long,
+        env = "VOXLOCAL_FREEFALL_PYTHON",
+        default_value = r"C:\Program Files\Freefall\brain\python\python.exe"
+    )]
+    freefall_python: PathBuf,
+
+    /// Optional path to Freefall config.toml (env: VOXLOCAL_FREEFALL_CONFIG; defaults to %USERPROFILE%\.config\freefall\config.toml)
+    #[arg(long, env = "VOXLOCAL_FREEFALL_CONFIG")]
+    freefall_config: Option<PathBuf>,
+
     /// Require a wake word ('فري فول' / 'حاسوب' / 'freefall') in --freefall dry-run mode (already ON by default in --freefall-live)
     #[arg(long)]
     wake_word: bool,
@@ -692,9 +704,24 @@ struct PersistentStt {
     stdout: BufReader<std::process::ChildStdout>,
 }
 
+fn resolve_asset_path(path: &PathBuf) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        return path.clone();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(path);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    path.clone()
+}
+
 impl PersistentStt {
     fn spawn(whisper_model: &str, lang: &str) -> Result<Self> {
-        let script = PathBuf::from("scripts\\stt_worker.py");
+        let script = resolve_asset_path(&PathBuf::from("scripts\\stt_worker.py"));
         let mut child = Command::new("python")
             .arg("-u")
             .arg(&script)
@@ -704,7 +731,12 @@ impl PersistentStt {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .with_context(|| format!("Failed to spawn Python STT worker at {}", script.display()))?;
+            .with_context(|| {
+                format!(
+                    "Failed to spawn Python STT worker at {} (is Python installed and on PATH? Run .\\scripts\\setup.ps1)",
+                    script.display()
+                )
+            })?;
 
         let stdin = child.stdin.take().context("No stdin on STT worker")?;
         let mut stdout = BufReader::new(child.stdout.take().context("No stdout on STT worker")?);
@@ -769,14 +801,15 @@ fn main() -> Result<()> {
 
     // Auto-select Arabic Piper voice when --lang ar and default English model wasn't overridden
     let default_en_piper = PathBuf::from("assets\\piper\\en_US-lessac-medium.onnx");
-    let default_ar_piper = PathBuf::from("assets\\piper\\ar_JO-kareem-medium.onnx");
+    let default_ar_piper = resolve_asset_path(&PathBuf::from("assets\\piper\\ar_JO-kareem-medium.onnx"));
+    let piper_bin_path = resolve_asset_path(&cli.piper_bin);
     let piper_model_path = if is_arabic
         && cli.piper_model == default_en_piper
         && default_ar_piper.exists()
     {
         default_ar_piper
     } else {
-        cli.piper_model.clone()
+        resolve_asset_path(&cli.piper_model)
     };
 
     let ns_level = match cli.ns.to_lowercase().as_str() {
@@ -967,6 +1000,12 @@ fn main() -> Result<()> {
 
     // === LIVE LLM CHAT / FREEFALL AGENT MODE ===
     if freefall_mode {
+        if !cli.freefall_python.exists() {
+            anyhow::bail!(
+                "Freefall Python executable not found at '{}'.\nPass --freefall-python <PATH> or set the VOXLOCAL_FREEFALL_PYTHON environment variable.",
+                cli.freefall_python.display()
+            );
+        }
         println!(
             "  Agent   : Freefall ({}, wake_word={})",
             if cli.freefall_live {
@@ -980,6 +1019,7 @@ fn main() -> Result<()> {
             },
             ff_wake
         );
+        println!("  Freefall: {}", cli.freefall_python.display());
     } else if is_openai_compat {
         println!(
             "  LLM     : {} (OpenAI-compatible /v1/chat/completions, model: {})",
@@ -1007,12 +1047,12 @@ fn main() -> Result<()> {
     );
     println!(
         "  TTS     : {} ({})",
-        cli.piper_bin.display(),
+        piper_bin_path.display(),
         piper_model_path.display()
     );
     println!("  Warming up persistent Piper TTS...");
     let mut piper = PersistentPiper::new(
-        cli.piper_bin.clone(),
+        piper_bin_path,
         piper_model_path.clone(),
         out_rate,
         Arc::clone(&pb_prod),
@@ -1048,6 +1088,8 @@ fn main() -> Result<()> {
     let ff_live = cli.freefall_live;
     let ff_no_confirm = cli.freefall_no_confirm;
     let ff_max_turns = cli.freefall_max_turns;
+    let ff_python_path = cli.freefall_python.clone();
+    let ff_config_override = cli.freefall_config.clone();
     let ff_lang = cli.lang.clone();
 
     std::thread::spawn(move || {
@@ -1133,13 +1175,14 @@ fn main() -> Result<()> {
                 prev_turn_was_interrupted = false;
 
                 let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
-                let ff_python = PathBuf::from(r"C:\Program Files\Freefall\brain\python\python.exe");
-                let ff_config = PathBuf::from(&user_profile)
-                    .join(".config")
-                    .join("freefall")
-                    .join("config.toml");
+                let ff_config = ff_config_override.clone().unwrap_or_else(|| {
+                    PathBuf::from(&user_profile)
+                        .join(".config")
+                        .join("freefall")
+                        .join("config.toml")
+                });
 
-                let mut cmd = Command::new(&ff_python);
+                let mut cmd = Command::new(&ff_python_path);
                 cmd.env("PYTHONUTF8", "1")
                     .env("PYTHONIOENCODING", "utf-8")
                     .args(["-I", "-B", "-X", "utf8", "-m", "freefall.cli", "run", "--config"])

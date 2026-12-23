@@ -81,18 +81,25 @@ You do **not** need Python, Ollama, or Piper just to verify AEC3 + barge-in on y
 - [Ollama](https://ollama.com/) running locally (`ollama serve`) with a model pulled (e.g., `ollama pull qwen3:8b` or `ollama pull qwen3-vl:4b-instruct`)
 - [Rust](https://rustup.rs/) (if building from source) + Python 3.10+ (for CUDA/CPU `faster-whisper` STT)
 
-### 1. Clone & Setup
+### Option A: Pre-Built Windows Release Zip (Fastest — No Rust Required)
+1. Download and extract `voxlocal-<tag>-windows-x64.zip` from [GitHub Releases](https://github.com/abdelrazzakkayrawan/voxlocal/releases) (automatically built on every version tag via GitHub Actions; includes `voxlocal.exe`, `scripts/`, `assets/test_speech_48k.wav`, and `RUN.md`).
+2. Run the single setup command (checks Python & Ollama with clear errors if missing, installs `faster-whisper`, downloads Piper + voice):
+```powershell
+.\scripts\setup.ps1
+# Add -Arabic for local Arabic TTS, or -SkipOllama if using LM Studio / llama.cpp / vLLM
+```
+3. Start talking:
+```powershell
+.\voxlocal.exe --chat --lang en --model qwen3:8b
+```
+
+### Option B: Build from Source
 ```powershell
 git clone https://github.com/abdelrazzakkayrawan/voxlocal.git
 cd voxlocal
 
-# Downloads Piper TTS binary + English voice + installs faster-whisper & numpy
-# Add -Arabic to also download and auto-patch the local Arabic neural voice (ar_JO-kareem-medium)
+# Single setup command (fails clearly if Python or Ollama is missing)
 .\scripts\setup.ps1
-```
-
-### 2. Build & Talk
-```powershell
 cargo build --release
 
 # Ollama (default: http://127.0.0.1:11434)
@@ -101,7 +108,7 @@ cargo build --release
 # LM Studio / llama.cpp / vLLM (auto-detects OpenAI /v1/chat/completions SSE when URL ends with /v1)
 .\target\release\voxlocal.exe --chat --base-url http://127.0.0.1:1234/v1 --model local-model
 
-# Arabic conversation (requires setup.ps1 -Arabic)
+# Arabic conversation (requires .\scripts\setup.ps1 -Arabic)
 .\target\release\voxlocal.exe --chat --lang ar --model qwen3:8b
 ```
 
@@ -141,6 +148,8 @@ If you use [Freefall](https://github.com/freefall-ai/freefall) on Windows to con
 | `--wake-word` | `false` (dry-run) / `true` (live) | Require a wake word (`freefall` / `فري فول` / `حاسوب`) in `--freefall` dry-run mode |
 | `--no-wake-word` | `false` | Opt out of the default wake-word requirement in `--freefall-live` mode |
 | `--freefall-no-confirm` | `false` | **Dangerous:** Skip Freefall confirmation prompts in `--freefall-live` mode |
+| `--freefall-python` | `C:\Program Files\Freefall\brain\python\python.exe` | Path to Freefall's Python binary (env: `VOXLOCAL_FREEFALL_PYTHON`) |
+| `--freefall-config` | `%USERPROFILE%\.config\freefall\config.toml` | Optional path to Freefall `config.toml` (env: `VOXLOCAL_FREEFALL_CONFIG`) |
 | `--model` | `qwen3-vl:4b-instruct` | LLM model name |
 | `--base-url` / `--ollama-url` | `http://127.0.0.1:11434` | Ollama URL, or any `.../v1` OpenAI-compatible server (LM Studio, llama.cpp, vLLM) |
 | `--api-key` | `""` | Optional bearer token for OpenAI-compatible servers (or `OPENAI_API_KEY` env var) |

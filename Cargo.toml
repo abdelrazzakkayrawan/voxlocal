@@ -6,7 +6,7 @@ description = "Full-duplex local voice engine with WebRTC AEC3, Silero VAD, inst
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 cpal = "0.15"
 hound = "3.5"
 ringbuf = "0.4"

@@ -1,0 +1,50 @@
+name: Release Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Stage Windows release archive
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $stage = "dist/stage"
+          New-Item -ItemType Directory -Force -Path "$stage/scripts", "$stage/assets" | Out-Null
+
+          Copy-Item "target/release/voxlocal.exe" "$stage/voxlocal.exe"
+          Copy-Item "scripts/setup.ps1" "$stage/scripts/setup.ps1"
+          Copy-Item "scripts/stt_worker.py" "$stage/scripts/stt_worker.py"
+          Copy-Item "scripts/setup_piper.py" "$stage/scripts/setup_piper.py"
+          Copy-Item "assets/test_speech_48k.wav" "$stage/assets/test_speech_48k.wav"
+          Copy-Item "RUN.md" "$stage/RUN.md"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+
+          $zipPath = "dist/voxlocal-$tag-windows-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/voxlocal-${{ github.ref_name }}-windows-x64.zip
