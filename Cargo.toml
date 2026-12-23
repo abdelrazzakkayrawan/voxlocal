@@ -1,0 +1,21 @@
+[package]
+name = "voxlocal"
+version = "0.1.0"
+edition = "2021"
+description = "Full-duplex local voice engine with WebRTC AEC3, Silero VAD, instant barge-in, and Ollama streaming"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+cpal = "0.15"
+hound = "3.5"
+ringbuf = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sonora = "0.3"
+ureq = { version = "3", default-features = false }
+voice_activity_detector = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
