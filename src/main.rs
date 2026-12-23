@@ -262,66 +262,180 @@ fn downsample_48k_to_16k(frame_48k: &[f32], out_16k: &mut Vec<f32>) {
     }
 }
 
-fn is_stop_command(text: &str) -> bool {
-    let cleaned = text
-        .trim()
-        .to_lowercase()
-        .trim_matches(|c: char| matches!(c, '.' | ',' | '،' | '!' | '؟' | '?' | ' '))
-        .to_string();
-    matches!(
-        cleaned.as_str(),
-        "توقف"
-            | "قف"
-            | "وقف"
-            | "أوقف"
-            | "اوقف"
-            | "توقفي"
-            | "إلغاء"
-            | "الغاء"
-            | "الغي"
-            | "ألغي"
-            | "خروج"
-            | "stop"
-            | "cancel"
-            | "abort"
-            | "quit"
-    )
-}
-
-fn strip_wake_word(text: &str, require_wake: bool) -> Option<String> {
-    let trimmed = text.trim();
-    let lower = trimmed.to_lowercase();
-    const WAKES: &[&str] = &[
-        "فري فول",
-        "فريفول",
-        "فري فال",
-        "يا حاسوب",
-        "يا كمبيوتر",
-        "يا مساعد",
-        "حاسوب",
-        "كمبيوتر",
-        "freefall",
-        "free fall",
-    ];
-    for w in WAKES {
-        if lower.starts_with(w) {
-            let skip_chars = w.chars().count();
-            let tail: String = trimmed.chars().skip(skip_chars).collect();
-            let rest = tail
-                .trim_start_matches(|c: char| matches!(c, ' ' | ',' | '،' | ':' | '.' | '-' | '!' | '؟' | '?'))
-                .trim();
-            return if rest.is_empty() {
-                None
-            } else {
-                Some(rest.to_string())
-            };
+/// Normalize text for command matching: lowercase, fold Arabic Alef variants (أ/إ/آ/ٱ -> ا),
+/// strip Arabic diacritics and tatweel, and treat punctuation as word separators.
+fn normalize_command_word(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        // Strip Arabic diacritics (harakat), superscript Alef, and tatweel
+        if matches!(c, '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{0640}') {
+            continue;
+        }
+        let mapped = match c {
+            'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
+            _ => c,
+        };
+        if mapped.is_alphanumeric() {
+            for lc in mapped.to_lowercase() {
+                out.push(lc);
+            }
         }
     }
-    if require_wake {
-        None
-    } else {
-        Some(trimmed.to_string())
+    out
+}
+
+/// Split original text into normalized tokens while keeping each token's original byte end offset.
+fn tokenize_with_spans(text: &str) -> Vec<(String, usize)> {
+    let mut tokens = Vec::new();
+    let mut cur_start: Option<usize> = None;
+
+    for (idx, ch) in text.char_indices() {
+        let is_word_char =
+            ch.is_alphanumeric() || matches!(ch, '\u{064B}'..='\u{065F}' | '\u{0670}' | '\u{0640}');
+        if is_word_char {
+            if cur_start.is_none() {
+                cur_start = Some(idx);
+            }
+        } else if let Some(start) = cur_start.take() {
+            let norm = normalize_command_word(&text[start..idx]);
+            if !norm.is_empty() {
+                tokens.push((norm, idx));
+            }
+        }
     }
+    if let Some(start) = cur_start {
+        let norm = normalize_command_word(&text[start..]);
+        if !norm.is_empty() {
+            tokens.push((norm, text.len()));
+        }
+    }
+    tokens
+}
+
+/// Strip an optional leading wake word (normalized for case, punctuation, and Arabic variants).
+/// Returns `(remaining_text, had_wake_word)`.
+fn strip_wake_word(text: &str) -> (String, bool) {
+    let trimmed = text.trim();
+    let tokens = tokenize_with_spans(trimmed);
+    if tokens.is_empty() {
+        return (String::new(), false);
+    }
+
+    const WAKE_PHRASES: &[&[&str]] = &[
+        &["فري", "فول"],
+        &["فري", "فال"],
+        &["يا", "حاسوب"],
+        &["يا", "كمبيوتر"],
+        &["يا", "مساعد"],
+        &["free", "fall"],
+        &["فريفول"],
+        &["حاسوب"],
+        &["كمبيوتر"],
+        &["freefall"],
+    ];
+
+    for phrase in WAKE_PHRASES {
+        if tokens.len() >= phrase.len()
+            && phrase
+                .iter()
+                .enumerate()
+                .all(|(i, w)| tokens[i].0 == *w)
+        {
+            let end_byte = tokens[phrase.len() - 1].1;
+            let rest = trimmed[end_byte..]
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .trim();
+            return (rest.to_string(), true);
+        }
+    }
+
+    (trimmed.to_string(), false)
+}
+
+/// Returns true only when the utterance (after optional wake-word stripping) consists exclusively
+/// of stop words/phrases plus allowed conversational fillers, with at least one stop word/phrase.
+/// Normal tasks such as "stop the music in Spotify" return false.
+fn is_stop_command(text: &str) -> bool {
+    let tokens: Vec<String> = tokenize_with_spans(text).into_iter().map(|(t, _)| t).collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    const STOP_PHRASES: &[&[&str]] = &[
+        &["وقف", "التنفيذ"],
+        &["اوقف", "التنفيذ"],
+        &["توقف", "عن", "التنفيذ"],
+        &["الغاء", "التنفيذ"],
+        &["الغي", "التنفيذ"],
+        &["الغاء", "الامر"],
+        &["الغي", "الامر"],
+        &["الغاء", "المهمة"],
+        &["الغاء", "المهمه"],
+        &["الغي", "المهمة"],
+        &["الغي", "المهمه"],
+        &["stop", "running"],
+        &["stop", "execution"],
+        &["stop", "everything"],
+        &["stop", "that"],
+        &["stop", "this"],
+        &["cancel", "that"],
+        &["cancel", "this"],
+        &["cancel", "task"],
+        &["cancel", "execution"],
+        &["abort", "task"],
+        &["abort", "execution"],
+    ];
+
+    const STOP_WORDS: &[&str] = &[
+        "stop", "cancel", "abort", "quit", "halt",
+        "توقف", "توقفي", "قف", "وقف", "وقفي", "اوقف", "اوقفي",
+        "الغاء", "الغي", "الغى", "خروج",
+    ];
+
+    const FILLER_PHRASES: &[&[&str]] = &[
+        &["لو", "سمحت"],
+        &["لو", "سمحتي"],
+        &["من", "فضلك"],
+        &["right", "now"],
+    ];
+
+    const FILLER_WORDS: &[&str] = &[
+        "it", "now", "please", "pls", "hey", "just", "ok", "okay",
+        "يا", "زلمة", "زلمه", "خلص", "هلق", "هلا", "الان", "رجاء", "رجاءا", "فورا",
+    ];
+
+    let mut i = 0;
+    let mut has_stop = false;
+
+    while i < tokens.len() {
+        if let Some(phrase) = STOP_PHRASES.iter().find(|p| {
+            i + p.len() <= tokens.len()
+                && p.iter().enumerate().all(|(k, w)| tokens[i + k] == *w)
+        }) {
+            has_stop = true;
+            i += phrase.len();
+            continue;
+        }
+        if STOP_WORDS.contains(&tokens[i].as_str()) {
+            has_stop = true;
+            i += 1;
+            continue;
+        }
+        if let Some(phrase) = FILLER_PHRASES.iter().find(|p| {
+            i + p.len() <= tokens.len()
+                && p.iter().enumerate().all(|(k, w)| tokens[i + k] == *w)
+        }) {
+            i += phrase.len();
+            continue;
+        }
+        if FILLER_WORDS.contains(&tokens[i].as_str()) {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+
+    has_stop
 }
 
 fn kill_active_freefall(slot: &Arc<Mutex<Option<Child>>>, running: &Arc<AtomicBool>) {
@@ -978,7 +1092,9 @@ fn main() -> Result<()> {
             println!("\n[YOU] ({stt_ms}ms STT): {trimmed}");
 
             if freefall_mode {
-                if is_stop_command(trimmed) {
+                // Always strip an optional wake word first, then check for stop (stop never requires wake word).
+                let (after_wake, had_wake) = strip_wake_word(trimmed);
+                if is_stop_command(&after_wake) {
                     kill_active_freefall(&ff_slot_worker, &ff_run_worker);
                     let ack = if is_arabic { "توقفت." } else { "Stopped." };
                     println!("[FREEFALL] Aborted by voice.");
@@ -987,10 +1103,15 @@ fn main() -> Result<()> {
                     prev_turn_was_interrupted = false;
                     continue;
                 }
-                let Some(task) = strip_wake_word(trimmed, ff_wake) else {
+                if ff_wake && !had_wake {
                     println!("[FREEFALL] Ignored (wake word required).");
                     continue;
-                };
+                }
+                let task = after_wake.trim().to_string();
+                if task.is_empty() {
+                    println!("[FREEFALL] Ignored (empty task after wake word).");
+                    continue;
+                }
 
                 // Kill any prior Freefall task cleanly before launching the new one
                 kill_active_freefall(&ff_slot_worker, &ff_run_worker);
