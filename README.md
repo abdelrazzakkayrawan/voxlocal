@@ -1,6 +1,6 @@
 # voxlocal
 
-**Native Rust full-duplex local voice engine for Ollama, LM Studio, llama.cpp, vLLM & Freefall — real WebRTC AEC3, instant `<1ms` barge-in, and ~500ms voice-to-voice latency on open laptop/desktop speakers (no headphones required).**
+**Native Rust full-duplex local voice engine for Ollama, LM Studio, llama.cpp, vLLM & Freefall — WebRTC AEC3, ~80–100ms barge-in, and ~650ms post-VAD pipeline latency on open laptop/desktop speakers (no headphones required).**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.85+-orange.svg)](https://www.rust-lang.org/)
@@ -17,7 +17,7 @@ Most local voice assistants for Ollama fail on open speakers for three reasons:
 `voxlocal` solves the hard real-time audio layer in native Rust:
 - **Pure-Rust WebRTC AEC3 (`sonora`)** + High-Pass Filter + Noise Suppression + AGC2 fed by the exact 10ms speaker playback reference at native **48 kHz** WASAPI rate.
 - **Silero VAD v5 (`voice_activity_detector`)** running on the echo-cancelled 16 kHz stream with lock-free SPSC ring buffers (`ringbuf`).
-- **Nanosecond playback cutoff + instant background TTS pre-warm** on barge-in (zero stale audio bleed).
+- **Fast barge-in cutoff (~80–100ms end-to-end acoustic cutoff):** `64ms` Silero VAD detection (`2 × 32ms` chunks) + `~10–20ms` WASAPI output buffer drain (atomic abort flag flips in `<1µs`), plus instant background TTS pre-warm so zero stale audio bleeds into the next turn.
 - **Works with any local LLM server:** Native Ollama `/api/chat` (`think: false` for Qwen3/DeepSeek) **plus** auto-detected OpenAI-compatible `/v1/chat/completions` SSE for **LM Studio**, **llama.cpp (`llama-server`)**, **vLLM**, **LocalAI**, and **Jan**.
 
 ---
@@ -33,12 +33,13 @@ Tested on a Windows laptop's built-in speakers (`Speakers (Realtek(R) Audio)`) a
 | **Measured Echo Return Loss Enhancement (ERLE)** | `+0.0 dB` | **up to `+55.7 dB`** (up to `+59.7 dB` with `--ns high`) |
 | **Silero VAD during silence while AI speaks** | `0.52` – `0.87` | **`0.00`** across 12.2s continuous playback |
 | **False barge-ins during silence** | **4 false triggers in 10s** | **0 false triggers** |
-| **Double-talk barge-in (human voice `-34.2 dB`, quieter than `-24.9 dB` echo)** | Broken by echo | **Instant `500ns` cut (`vad=0.87`)** |
+| **Double-talk barge-in (human voice `-34.2 dB`, quieter than `-24.9 dB` echo)** | Broken by echo | **Clean trigger (`vad=0.87`, `~80–100ms` acoustic cutoff)** |
 
-### Live End-to-End Latency with Local Ollama (RTX 3060 Ti 8 GB, Windows 11)
+### Live Latency Breakdown with Local Ollama (RTX 3060 Ti 8 GB, Windows 11)
 - **STT (`faster-whisper small`, CUDA `float16`, persistent warm worker):** `216ms – 410ms`
 - **LLM TTFT (`qwen3-vl:4b-instruct` / `qwen3:8b`, streaming `/api/chat`):** `26ms – 77ms`
-- **Total End-of-Speech → First Audio on Speakers (`TOTAL_TTFA`):** **`460ms – 878ms`** (median `~650ms`, including after rapid consecutive barge-ins)
+- **Post-VAD pipeline latency (endpoint closed → first audio on speakers, excluding trailing silence):** **`460ms – 878ms`** (median `~650ms`, including after rapid consecutive barge-ins)
+- **Total human-perceived turn latency (including default `--silence-ms 900` endpointing wait):** **`~1.35s – 1.75s`** (tunable down to `--silence-ms 550` for `~1.0s – 1.2s` faster turn-taking)
 
 ---
 
