@@ -114,12 +114,18 @@ cargo build --release
 If you use [Freefall](https://github.com/freefall-ai/freefall) on Windows to control your mouse & keyboard by voice, `voxlocal` can replace its blocking mic loop with continuous WebRTC AEC3 + Silero VAD + CUDA Whisper + live voice abort:
 
 ```powershell
-# Safe dry-run preview first
+# Safe dry-run preview first (prints planned actions, injects nothing; no wake word required)
 .\target\release\voxlocal.exe --freefall --lang en
 
-# Real hands-free mouse & keyboard control (interrupt or say "Stop" / "توقف" anytime to kill the active task!)
-.\target\release\voxlocal.exe --freefall --freefall-live --freefall-no-confirm --lang en
+# Real mouse & keyboard control (requires wake word 'freefall' / 'فري فول' / 'حاسوب' by default!)
+# Stop commands ('stop', 'stop it', 'توقف يا زلمة', 'وقف التنفيذ') NEVER require a wake word.
+.\target\release\voxlocal.exe --freefall --freefall-live --lang en
+
+# Optional: opt out of the wake-word requirement in live mode
+.\target\release\voxlocal.exe --freefall --freefall-live --no-wake-word --lang en
 ```
+
+> **Warning — `--freefall-no-confirm`:** You can optionally pass `--freefall-no-confirm` alongside `--freefall-live` to skip Freefall's terminal confirmation prompts. Only enable this if you understand the risk: it allows the agent to send messages, delete files, submit forms, or trigger irreversible actions without asking first. Keep your wake word enabled or be ready to say `"stop"` / press `Esc` twice to abort immediately.
 
 ---
 
@@ -130,7 +136,11 @@ If you use [Freefall](https://github.com/freefall-ai/freefall) on Windows to con
 | `--chat` | default | Live full-duplex voice chat with local Ollama |
 | `--test-aec` | `false` | Standalone AEC3 + barge-in acoustic test using a 48 kHz WAV file |
 | `--no-aec` | `false` | Disable AEC3/NS/AGC2 in `--test-aec` for A/B echo comparison |
-| `--freefall` | `false` | Full-duplex voice bridge with live voice-abort for Freefall |
+| `--freefall` | `false` | Full-duplex voice bridge with live voice-abort for Freefall (safe dry-run by default) |
+| `--freefall-live` | `false` | Enable real mouse/keyboard injection in `--freefall` mode (requires wake word by default) |
+| `--wake-word` | `false` (dry-run) / `true` (live) | Require a wake word (`freefall` / `فري فول` / `حاسوب`) in `--freefall` dry-run mode |
+| `--no-wake-word` | `false` | Opt out of the default wake-word requirement in `--freefall-live` mode |
+| `--freefall-no-confirm` | `false` | **Dangerous:** Skip Freefall confirmation prompts in `--freefall-live` mode |
 | `--model` | `qwen3-vl:4b-instruct` | LLM model name |
 | `--base-url` / `--ollama-url` | `http://127.0.0.1:11434` | Ollama URL, or any `.../v1` OpenAI-compatible server (LM Studio, llama.cpp, vLLM) |
 | `--api-key` | `""` | Optional bearer token for OpenAI-compatible servers (or `OPENAI_API_KEY` env var) |

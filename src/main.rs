@@ -41,11 +41,11 @@ struct Cli {
     #[arg(long)]
     freefall: bool,
 
-    /// Enable real mouse/keyboard control in --freefall mode (default is safe --dry-run)
+    /// Enable real mouse/keyboard control in --freefall mode (default is safe --dry-run; requires wake word by default unless --no-wake-word is passed)
     #[arg(long)]
     freefall_live: bool,
 
-    /// Skip Freefall confirmation prompts in --freefall-live mode (fully hands-free)
+    /// Skip Freefall confirmation prompts in --freefall-live mode (WARNING: executes sending, deleting, or other risky actions without asking)
     #[arg(long)]
     freefall_no_confirm: bool,
 
@@ -53,9 +53,13 @@ struct Cli {
     #[arg(long, default_value_t = 8)]
     freefall_max_turns: u32,
 
-    /// Require a wake word ('فري فول' / 'حاسوب' / 'freefall') before sending commands in --freefall mode
+    /// Require a wake word ('فري فول' / 'حاسوب' / 'freefall') in --freefall dry-run mode (already ON by default in --freefall-live)
     #[arg(long)]
     wake_word: bool,
+
+    /// Disable the default wake-word requirement in --freefall-live mode (any spoken utterance runs as a live task; stop commands never require a wake word)
+    #[arg(long, conflicts_with = "wake_word")]
+    no_wake_word: bool,
 
     /// Sonora noise suppression level: low, moderate, high
     #[arg(long, default_value = "moderate")]
@@ -953,6 +957,14 @@ fn main() -> Result<()> {
         std::env::var("OPENAI_API_KEY").unwrap_or_default()
     };
 
+    // Safe default: --freefall-live requires a wake word unless explicitly opted out via --no-wake-word.
+    // Dry-run stays unchanged (no wake word unless --wake-word is passed).
+    let ff_wake = if cli.freefall_live {
+        !cli.no_wake_word
+    } else {
+        cli.wake_word
+    };
+
     // === LIVE LLM CHAT / FREEFALL AGENT MODE ===
     if freefall_mode {
         println!(
@@ -966,7 +978,7 @@ fn main() -> Result<()> {
             } else {
                 "DRY-RUN (safe preview; add --freefall-live for real mouse/keyboard)"
             },
-            cli.wake_word
+            ff_wake
         );
     } else if is_openai_compat {
         println!(
@@ -1036,7 +1048,6 @@ fn main() -> Result<()> {
     let ff_live = cli.freefall_live;
     let ff_no_confirm = cli.freefall_no_confirm;
     let ff_max_turns = cli.freefall_max_turns;
-    let ff_wake = cli.wake_word;
     let ff_lang = cli.lang.clone();
 
     std::thread::spawn(move || {
