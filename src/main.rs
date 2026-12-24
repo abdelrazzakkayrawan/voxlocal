@@ -27,6 +27,33 @@ const FRAME_MS: usize = 10;
 const ENGINE_FRAME_SAMPLES: usize = (ENGINE_RATE as usize * FRAME_MS) / 1000; // 480 samples
 const VAD_FRAME_SAMPLES: usize = 512; // Silero VAD v5 @ 16kHz = 32ms
 
+#[cfg(windows)]
+const DEFAULT_PYTHON: &str = "python";
+#[cfg(not(windows))]
+const DEFAULT_PYTHON: &str = "python3";
+
+fn default_piper_bin() -> PathBuf {
+    let mut p = PathBuf::from("assets").join("piper").join("piper");
+    if cfg!(windows) {
+        p.push("piper.exe");
+    } else {
+        p.push("piper");
+    }
+    p
+}
+
+fn default_en_piper_model() -> PathBuf {
+    PathBuf::from("assets")
+        .join("piper")
+        .join("en_US-lessac-medium.onnx")
+}
+
+fn default_ar_piper_model() -> PathBuf {
+    PathBuf::from("assets")
+        .join("piper")
+        .join("ar_JO-kareem-medium.onnx")
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "voxlocal",
@@ -105,12 +132,16 @@ struct Cli {
     #[arg(long, default_value = "en")]
     lang: String,
 
-    /// Path to piper.exe
-    #[arg(long, default_value = "assets\\piper\\piper\\piper.exe")]
+    /// Python executable used to run the local faster-whisper STT worker
+    #[arg(long, default_value = DEFAULT_PYTHON)]
+    python: String,
+
+    /// Path to Piper TTS binary (falls back to 'piper' on PATH if default path is missing)
+    #[arg(long, default_value_os_t = default_piper_bin())]
     piper_bin: PathBuf,
 
     /// Path to Piper ONNX voice model
-    #[arg(long, default_value = "assets\\piper\\en_US-lessac-medium.onnx")]
+    #[arg(long, default_value_os_t = default_en_piper_model())]
     piper_model: PathBuf,
 
     /// VAD speech probability threshold to trigger barge-in (0.0 - 1.0)
@@ -719,10 +750,128 @@ fn resolve_asset_path(path: &PathBuf) -> PathBuf {
     path.clone()
 }
 
+fn find_on_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_piper_bin(cli_path: &PathBuf) -> PathBuf {
+    let resolved = resolve_asset_path(cli_path);
+    if resolved.is_file() {
+        return resolved;
+    }
+    let is_default = *cli_path == default_piper_bin();
+    let is_bare_name = cli_path.components().count() == 1;
+    if is_default || is_bare_name {
+        let name = if is_bare_name {
+            cli_path.to_string_lossy().into_owned()
+        } else {
+            "piper".to_string()
+        };
+        if let Some(found) = find_on_path(&name) {
+            return found;
+        }
+        #[cfg(windows)]
+        if !name.ends_with(".exe") {
+            if let Some(found) = find_on_path(&format!("{name}.exe")) {
+                return found;
+            }
+        }
+        if is_default {
+            return PathBuf::from("piper");
+        }
+    }
+    resolved
+}
+
+#[inline]
+fn f32_to_i16(s: f32) -> i16 {
+    (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
+}
+
+#[inline]
+fn f32_to_u16(s: f32) -> u16 {
+    (((s.clamp(-1.0, 1.0) + 1.0) * 0.5) * u16::MAX as f32).round() as u16
+}
+
+#[inline]
+fn i16_to_f32(s: i16) -> f32 {
+    s as f32 / 32768.0
+}
+
+#[inline]
+fn u16_to_f32(s: u16) -> f32 {
+    (s as f32 / 32768.0) - 1.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_output_frames<T, C, P, F>(
+    data: &mut [T],
+    out_channels: usize,
+    gain: f32,
+    abort_out: &AtomicBool,
+    playing_out: &AtomicBool,
+    pb_cons: &mut C,
+    ref_prod: &mut P,
+    silence: T,
+    convert: F,
+) where
+    T: Copy,
+    C: Consumer<Item = f32>,
+    P: Producer<Item = f32>,
+    F: Fn(f32) -> T,
+{
+    if abort_out.load(Ordering::Acquire) {
+        // Drain stale audio ONCE at callback start and output silence immediately!
+        while pb_cons.try_pop().is_some() {}
+        for frame in data.chunks_mut(out_channels) {
+            for ch in frame.iter_mut() {
+                *ch = silence;
+            }
+            let _ = ref_prod.try_push(0.0);
+        }
+        playing_out.store(false, Ordering::Release);
+        return;
+    }
+    let mut any_non_zero = false;
+    for frame in data.chunks_mut(out_channels) {
+        let s = if let Some(v) = pb_cons.try_pop() {
+            any_non_zero = true;
+            v * gain
+        } else {
+            0.0
+        };
+        let sample_out = convert(s);
+        for ch in frame.iter_mut() {
+            *ch = sample_out;
+        }
+        let _ = ref_prod.try_push(s);
+    }
+    playing_out.store(any_non_zero, Ordering::Release);
+}
+
+fn read_input_frames<T, P, F>(data: &[T], in_channels: usize, cap_prod: &mut P, convert: F)
+where
+    T: Copy,
+    P: Producer<Item = f32>,
+    F: Fn(T) -> f32,
+{
+    for frame in data.chunks(in_channels) {
+        let mono = frame.iter().map(|&v| convert(v)).sum::<f32>() / in_channels as f32;
+        let _ = cap_prod.try_push(mono);
+    }
+}
+
 impl PersistentStt {
-    fn spawn(whisper_model: &str, lang: &str) -> Result<Self> {
-        let script = resolve_asset_path(&PathBuf::from("scripts\\stt_worker.py"));
-        let mut child = Command::new("python")
+    fn spawn(python_bin: &str, whisper_model: &str, lang: &str) -> Result<Self> {
+        let script = resolve_asset_path(&PathBuf::from("scripts").join("stt_worker.py"));
+        let mut child = Command::new(python_bin)
             .arg("-u")
             .arg(&script)
             .arg(whisper_model)
@@ -733,7 +882,8 @@ impl PersistentStt {
             .spawn()
             .with_context(|| {
                 format!(
-                    "Failed to spawn Python STT worker at {} (is Python installed and on PATH? Run .\\scripts\\setup.ps1)",
+                    "Failed to spawn Python STT worker '{}' at {} (is Python installed and on PATH? Pass --python <BIN> or run setup)",
+                    python_bin,
                     script.display()
                 )
             })?;
@@ -800,9 +950,9 @@ fn main() -> Result<()> {
     let is_arabic = cli.lang.eq_ignore_ascii_case("ar");
 
     // Auto-select Arabic Piper voice when --lang ar and default English model wasn't overridden
-    let default_en_piper = PathBuf::from("assets\\piper\\en_US-lessac-medium.onnx");
-    let default_ar_piper = resolve_asset_path(&PathBuf::from("assets\\piper\\ar_JO-kareem-medium.onnx"));
-    let piper_bin_path = resolve_asset_path(&cli.piper_bin);
+    let default_en_piper = default_en_piper_model();
+    let default_ar_piper = resolve_asset_path(&default_ar_piper_model());
+    let piper_bin_path = resolve_piper_bin(&cli.piper_bin);
     let piper_model_path = if is_arabic
         && cli.piper_model == default_en_piper
         && default_ar_piper.exists()
@@ -886,32 +1036,53 @@ fn main() -> Result<()> {
         SampleFormat::F32 => out_dev.build_output_stream(
             &out_cfg,
             move |data: &mut [f32], _| {
-                if abort_out.load(Ordering::Acquire) {
-                    // Drain stale audio ONCE at callback start and output silence immediately!
-                    while pb_cons.try_pop().is_some() {}
-                    for frame in data.chunks_mut(out_channels) {
-                        for ch in frame.iter_mut() {
-                            *ch = 0.0;
-                        }
-                        let _ = ref_prod.try_push(0.0);
-                    }
-                    playing_out.store(false, Ordering::Release);
-                    return;
-                }
-                let mut any_non_zero = false;
-                for frame in data.chunks_mut(out_channels) {
-                    let s = if let Some(v) = pb_cons.try_pop() {
-                        any_non_zero = true;
-                        v * gain
-                    } else {
-                        0.0
-                    };
-                    for ch in frame.iter_mut() {
-                        *ch = s;
-                    }
-                    let _ = ref_prod.try_push(s);
-                }
-                playing_out.store(any_non_zero, Ordering::Release);
+                write_output_frames(
+                    data,
+                    out_channels,
+                    gain,
+                    &abort_out,
+                    &playing_out,
+                    &mut pb_cons,
+                    &mut ref_prod,
+                    0.0,
+                    |s| s,
+                );
+            },
+            |err| eprintln!("[speaker stream err] {err}"),
+            None,
+        )?,
+        SampleFormat::I16 => out_dev.build_output_stream(
+            &out_cfg,
+            move |data: &mut [i16], _| {
+                write_output_frames(
+                    data,
+                    out_channels,
+                    gain,
+                    &abort_out,
+                    &playing_out,
+                    &mut pb_cons,
+                    &mut ref_prod,
+                    0,
+                    f32_to_i16,
+                );
+            },
+            |err| eprintln!("[speaker stream err] {err}"),
+            None,
+        )?,
+        SampleFormat::U16 => out_dev.build_output_stream(
+            &out_cfg,
+            move |data: &mut [u16], _| {
+                write_output_frames(
+                    data,
+                    out_channels,
+                    gain,
+                    &abort_out,
+                    &playing_out,
+                    &mut pb_cons,
+                    &mut ref_prod,
+                    32768,
+                    f32_to_u16,
+                );
             },
             |err| eprintln!("[speaker stream err] {err}"),
             None,
@@ -929,10 +1100,23 @@ fn main() -> Result<()> {
         SampleFormat::F32 => in_dev.build_input_stream(
             &in_cfg,
             move |data: &[f32], _| {
-                for frame in data.chunks(in_channels) {
-                    let mono = frame.iter().sum::<f32>() / in_channels as f32;
-                    let _ = cap_prod.try_push(mono);
-                }
+                read_input_frames(data, in_channels, &mut cap_prod, |v| v);
+            },
+            |err| eprintln!("[mic stream err] {err}"),
+            None,
+        )?,
+        SampleFormat::I16 => in_dev.build_input_stream(
+            &in_cfg,
+            move |data: &[i16], _| {
+                read_input_frames(data, in_channels, &mut cap_prod, i16_to_f32);
+            },
+            |err| eprintln!("[mic stream err] {err}"),
+            None,
+        )?,
+        SampleFormat::U16 => in_dev.build_input_stream(
+            &in_cfg,
+            move |data: &[u16], _| {
+                read_input_frames(data, in_channels, &mut cap_prod, u16_to_f32);
             },
             |err| eprintln!("[mic stream err] {err}"),
             None,
@@ -1060,7 +1244,7 @@ fn main() -> Result<()> {
         Arc::clone(&turn_epoch),
     )?;
     println!("  Loading warm CUDA faster-whisper ({})...", cli.whisper_model);
-    let mut stt = PersistentStt::spawn(&cli.whisper_model, &cli.lang)?;
+    let mut stt = PersistentStt::spawn(&cli.python, &cli.whisper_model, &cli.lang)?;
 
     enum PipelineEvent {
         PrewarmPiper,
